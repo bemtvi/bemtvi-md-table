@@ -29,16 +29,20 @@
 -- measured (a table is read in full), and each table's layout is cached until the
 -- buffer next changes.
 --
--- Toggles (read on every run; `:MdTableToggle` flips the buffer one and repaints):
---   * `btv.g.md_table_align = false` turns it off globally (default: on).
---   * `btv.b[bufnr].md_table_align = false` turns it off for one buffer; a buffer's
---     explicit value (true/false) overrides the global one.
+-- Options (`btv.option.define`): set them like any option, and a workspace can override
+-- them; `setup(opts)` gives their defaults, and a change repaints.
 --
--- Fill chars, global-local like the core's `'fillchars'` and `'listchars'`: a
--- `"pad:·,delimiter:-"` key:char list (or the table `{ pad = "·", delimiter = "-" }`),
--- where a key left out keeps its default. `setup({ fillchars = ... })` sets the base,
--- `btv.g.md_table_fillchars` overrides it, and `btv.b[bufnr].md_table_fillchars` the
--- global one, all read on every run.
+--   btv.o["md_table.enabled"]    align tables at all                  (default true)
+--   btv.o["md_table.align"]      honor `:---:` / `---:` in the cells  (default true)
+--   btv.o["md_table.wrap"]       under 'wrap', fit a table wider than the window as
+--                                a grid                               (default true)
+--   btv.o["md_table.fillchars"]  the padding's glyphs, a `"pad:·,delimiter:-"`
+--                                key:char list                        (default that)
+--
+--   btv.wso["md_table.wrap"] = false   -- this workspace only, persisted
+--
+-- `:MdTableToggle` flips one buffer, kept as `btv.b[bufnr].md_table_enabled`, which wins
+-- over the option. Toggled back to what the option says, the buffer follows it again.
 
 local layout = require("bemtvi-md-table.layout")
 
@@ -47,17 +51,22 @@ local M = {}
 local PROVIDER = "bemtvi-md-table"
 local DEFAULTS = {
   filetypes = { "markdown" },
+  enabled = true,
   align = true,
+  wrap = true,
   fillchars = { pad = "·", delimiter = "-" },
 }
 
--- The live configuration (`setup` replaces it).
-M.config =
-  { filetypes = DEFAULTS.filetypes, align = DEFAULTS.align, fillchars = DEFAULTS.fillchars }
+-- What `setup` configures that isn't an option: the filetypes the provider runs in.
+M.config = { filetypes = DEFAULTS.filetypes }
 
--- The last fill-chars error reported per buffer, so a bad variable is reported once,
--- not on every repaint.
-M._fill_errors = {}
+-- The last fill-chars error reported, so a bad value is reported once, not on every
+-- repaint.
+M._fill_error = nil
+
+-- The width each buffer's tables were last fitted to (false: none), so a change to it
+-- runs every window on the buffer again (see `fit_view`).
+M._fit_width = {}
 
 -- Per-buffer measurements, dropped when the buffer is: the tables measured at `tick`,
 -- and those of the tick before, whose parsed rows the next measure reuses:
@@ -69,15 +78,21 @@ local QUERY = "(pipe_table) @table"
 
 -- ----- toggles ----------------------------------------------------------------
 
--- `M.enabled(bufnr)` -> whether tables are aligned in `bufnr` (0 = current). The
--- buffer's explicit `btv.b[bufnr].md_table_align` wins over `btv.g.md_table_align`;
--- both unset means on.
+-- `M.enabled(bufnr)` -> whether tables are aligned in `bufnr` (0 = current): the
+-- buffer's `:MdTableToggle` state (`btv.b[bufnr].md_table_enabled`) when it has one,
+-- else the `md_table.enabled` option.
 function M.enabled(bufnr)
-  local b = btv.b[bufnr == 0 and btv.buf.current() or bufnr].md_table_align
+  local b = btv.b[bufnr == 0 and btv.buf.current() or bufnr].md_table_enabled
   if b ~= nil then
     return b ~= false
   end
-  return btv.g.md_table_align ~= false
+  return btv.o["md_table.enabled"]
+end
+
+-- `M.wraps()` -> whether a table wider than its window is drawn as a grid that fits
+-- it, under `'wrap'`: the `md_table.wrap` option.
+function M.wraps()
+  return btv.o["md_table.wrap"]
 end
 
 -- `M.refresh([bufnr])` — repaint now, after a toggle or a config change. With no
@@ -91,11 +106,16 @@ function M.refresh(bufnr)
 end
 
 -- `M.toggle([bufnr])` — flip alignment for one buffer (default: the current one) and
--- repaint it. Returns the new state.
+-- repaint it. Returns the new state. A buffer toggled back to what the option says
+-- drops its own state, so it follows the option again.
 function M.toggle(bufnr)
   bufnr = (bufnr == nil or bufnr == 0) and btv.buf.current() or bufnr
   local on = not M.enabled(bufnr)
-  btv.b[bufnr].md_table_align = on
+  if on == btv.o["md_table.enabled"] then
+    btv.b[bufnr].md_table_enabled = nil
+  else
+    btv.b[bufnr].md_table_enabled = on
+  end
   M.refresh(bufnr)
   return on
 end
@@ -165,22 +185,19 @@ local function parse_fillchars(value)
   return out
 end
 
--- `M.fillchars(bufnr)` -> fillchars | nil, error. The fill chars in effect for `bufnr`
--- (0 = current): `btv.b[bufnr].md_table_fillchars`, else `btv.g.md_table_fillchars`,
--- else setup's. An invalid variable gives nil and an `E474` message naming it.
-function M.fillchars(bufnr)
-  bufnr = bufnr == 0 and btv.buf.current() or bufnr
-  local scope, value = "b", btv.b[bufnr].md_table_fillchars
-  if value == nil then
-    scope, value = "g", btv.g.md_table_fillchars
-  end
-  if value == nil then
-    return M.config.fillchars
-  end
+-- A fill-chars table as the option's key:char list.
+local function fillchars_string(fc)
+  return "pad:" .. fc.pad .. ",delimiter:" .. fc.delimiter
+end
+
+-- `M.fillchars()` -> fillchars | nil, error. The fill chars in effect, `{ pad = ...,
+-- delimiter = ... }`, from the `md_table.fillchars` option. An invalid value gives nil
+-- and an `E474` message naming it.
+function M.fillchars()
+  local value = btv.o["md_table.fillchars"]
   local fc, why = parse_fillchars(value)
   if not fc then
-    local shown = type(value) == "string" and value or btv.inspect(value)
-    return nil, ("E474: Invalid argument: %s:md_table_fillchars=%s (%s)"):format(scope, shown, why)
+    return nil, ("E474: Invalid argument: md_table.fillchars=%s (%s)"):format(value, why)
   end
   return fc
 end
@@ -350,9 +367,13 @@ local function measure_table(buf, c, t)
       head = head + 1
       rows[head], offs[head] = prev.measured.rows[head], prev.offs[head]
     end
+    -- Row 1 is never taken from the other end, since its prefix is read differently,
+    -- nor row 2: a row reused there would change from a body row to the delimiter (or
+    -- back) without being in the rows the edit replaced, which the grid's column stats
+    -- are updated from.
     while
-      n - tail > math.max(head, 1)
-      and pn - tail > math.max(head, 1)
+      n - tail > math.max(head, 2)
+      and pn - tail > math.max(head, 2)
       and lines[n - tail] == pl[pn - tail]
     do
       rows[n - tail], offs[n - tail] = prev.measured.rows[pn - tail], prev.offs[pn - tail]
@@ -366,12 +387,12 @@ local function measure_table(buf, c, t)
     local row
     -- A body row may be written without any pipe (`lone`).
     if p == 0 then
-      row = layout.row(line, 0, layout.MAX_WIDTH, i > 2)
-    elseif p > layout.MAX_WIDTH then
+      row = layout.row(line, 0, layout.MAX_PARSE_WIDTH, i > 2)
+    elseif p > layout.MAX_PARSE_WIDTH then
       row = WIDE_ROW -- (each byte of a prefix is at least one cell)
     else
       local base = layout.width(line:sub(1, p))
-      row = layout.row(line:sub(p + 1), base, base + layout.MAX_WIDTH, i > 2)
+      row = layout.row(line:sub(p + 1), base, base + layout.MAX_PARSE_WIDTH, i > 2)
     end
     if row and row.wide then
       return too_big(t, lines)
@@ -386,10 +407,217 @@ local function measure_table(buf, c, t)
   t.lines, t.offs, t.complete = lines, offs, true
   local delimiter = lines[2] and lines[2]:sub((offs[2] or 0) + 1)
   if prev and prev.complete and head + tail > 0 then
+    -- Which rows the edit replaced, for the grid's column stats to be updated from
+    -- (`grid_agg`). The earlier measure drops its own, so the chain is one link long.
+    t.delta = {
+      prev = prev,
+      gone = { head + 1, #prev.lines - tail },
+      came = { head + 1, n - tail },
+    }
+    prev.delta = nil
     local gone = table.move(prev.measured.rows, head + 1, #prev.lines - tail, 1, {})
     return layout.update(prev.measured, rows, delimiter, gone, came)
   end
   return layout.measure_rows(rows, delimiter)
+end
+
+-- ----- the fitted grid --------------------------------------------------------
+
+-- The highlight group each kind of grid chunk draws in (see `layout.grid_rows`); a
+-- cell's text is `MdTableHeader` on the header row.
+local GRID_HL = {
+  border = "MdTableBorder",
+  text = "MdTableCell",
+  pad = "MdTablePad",
+  delimiter = "MdTableDelimiter",
+  ["break"] = "MdTableBreak",
+}
+
+-- What the grid draws before a row's table: its prefix as written, or as spaces when it
+-- holds a tab, whose width would move with the grid.
+local function grid_prefix(prefix)
+  if not prefix:find("\t") then
+    return prefix
+  end
+  -- Each tab to the spaces it takes where it sits; a quote's `>` is kept.
+  local out = {}
+  local col = 0
+  for c in prefix:gmatch(".") do
+    if c == "\t" then
+      local n = layout.width("\t", col)
+      out[#out + 1] = (" "):rep(n)
+      col = col + n
+    else
+      out[#out + 1] = c
+      col = col + 1
+    end
+  end
+  return table.concat(out)
+end
+
+-- The delimiter row's stats and those of a line that isn't a row: no cells, only the
+-- prefix, which the grid draws on it too.
+local function prefix_only(tbl, i)
+  local prefix = grid_prefix(tbl.lines[i]:sub(1, tbl.offs[i]))
+  return { nat = {}, word = {}, char = {}, pw = layout.width(prefix), prefix = prefix }
+end
+
+-- Row `i` of table `tbl` as the grid sees it: its cell texts, their
+-- `layout.cell_stats`, and its prefix and that prefix's width. Kept on the parsed row,
+-- which an edit elsewhere leaves in place (its line is the same string, so are its
+-- prefix and cells), so each row is measured once.
+local function grid_row(tbl, i)
+  local row = tbl.measured.rows[i]
+  if i == 2 or #row.cells == 0 then
+    return prefix_only(tbl, i)
+  end
+  if not row._grid then
+    local body = tbl.lines[i]:sub(tbl.offs[i] + 1)
+    local texts = layout.cell_texts(row, body)
+    local st = layout.cell_stats(texts)
+    st.prefix = grid_prefix(tbl.lines[i]:sub(1, tbl.offs[i]))
+    st.pw = layout.width(st.prefix)
+    st.texts = texts
+    row._grid = st
+  end
+  return row._grid
+end
+
+-- The column stats of table `tbl` (`layout.columns_agg`), kept on the table until the
+-- buffer changes. After an edit they are updated from the rows it replaced
+-- (`tbl.delta`, from `measure_table`) when the earlier measure had them, so a
+-- keystroke in a big table costs the rows it touched, not the table.
+local function grid_agg(tbl)
+  if tbl.gagg then
+    return tbl.gagg
+  end
+  local function all()
+    local stats = {}
+    for i = 1, #tbl.measured.rows do
+      stats[i] = grid_row(tbl, i)
+    end
+    return stats
+  end
+  local d = tbl.delta
+  if d and d.prev.gagg then
+    local gone, came = {}, {}
+    for i = d.gone[1], d.gone[2] do
+      gone[#gone + 1] = grid_row(d.prev, i)
+    end
+    for i = d.came[1], d.came[2] do
+      came[#came + 1] = grid_row(tbl, i)
+    end
+    tbl.gagg = layout.columns_update(d.prev.gagg, all, gone, came)
+  else
+    tbl.gagg = layout.columns_agg(all())
+  end
+  tbl.delta = nil
+  return tbl.gagg
+end
+
+-- The fitted grid of table `tbl` in a window `width` cells wide, or false when the
+-- table is drawn as typed: it fits as padded, its cells weren't all read
+-- (`layout.MAX_PARSE_WIDTH` and the other caps), or even its narrowest columns don't
+-- fit. Kept on the table per width, until the buffer changes.
+--
+-- ```
+-- grid = { widths = { ... }, widest = <the widest prefix's cells>, marks = { [i] = mark } }
+-- ```
+local function grid_for(tbl, width, showbreak)
+  tbl.grids = tbl.grids or {}
+  -- Per width and `'showbreak'`: the marks each grid keeps carry its breaks.
+  local key = width .. "\0" .. (showbreak or "")
+  local g = tbl.grids[key]
+  if g ~= nil then
+    return g
+  end
+  g = false
+  local m = tbl.measured
+  if tbl.complete and m.table and not m.unparsed then
+    -- As padded, each row is as wide as its columns and pipes (the first column counts
+    -- from the line start, so prefix and leading pipe are in it).
+    local drawn = 0
+    for _, w in ipairs(m.widths) do
+      drawn = drawn + w + 1
+    end
+    -- No pipe after an open last cell (read off the header: rows of one table close
+    -- theirs alike).
+    local head = m.rows[1].cells
+    if head[#head] and not head[#head].close and #head == #m.widths then
+      drawn = drawn - 1
+    end
+    if drawn > width then
+      local naturals, mins, widest = layout.columns_from(grid_agg(tbl))
+      local widths = layout.fit(naturals, mins, width - widest)
+      if widths then
+        g = { widths = widths, widest = widest, marks = {} }
+      end
+    end
+  end
+  if g then
+    g.showbreak = showbreak or ""
+  end
+  tbl.grids[key] = g
+  return g
+end
+
+-- The replace mark that draws row `i` of `tbl` in its fitted grid `g`, or nil for a
+-- line of the table that isn't a row. Its padding is plain spaces, whatever the fill
+-- chars: they set the padding apart from typed spaces, and nothing in the grid is laid
+-- out as typed, so there every space is added and a glyph in each would only clutter it.
+--
+-- Every row's prefix is padded to the widest, so rows that write theirs differently
+-- (`> ` and a lazy `>`, an indented row) still line up. A wrapped row's later screen
+-- rows keep a block quote's `>` but not a list item's marker, which would read as
+-- another item.
+local function grid_mark(tbl, g, i, row)
+  if g.marks[i] ~= nil then
+    return g.marks[i] or nil
+  end
+  local m = tbl.measured
+  local gr = grid_row(tbl, i)
+  local prefix = gr.prefix .. (" "):rep(g.widest - gr.pw)
+  local opts = {
+    aligns = btv.o["md_table.align"] and m.aligns or nil,
+    prefix = prefix,
+    cont_prefix = (prefix:gsub("[^> ]", " ")),
+    showbreak = g.showbreak,
+  }
+  local runs
+  if i == 2 then
+    runs = layout.grid_delimiter(g.widths, opts)
+  elseif gr.texts then
+    -- Wrapping a row's cells is the costly part, and an edit elsewhere leaves both the
+    -- row and (usually) the column widths as they were: keep the result on the row.
+    local key = table.concat(g.widths, ",")
+      .. "|"
+      .. prefix
+      .. "|"
+      .. table.concat(opts.aligns or {}, ",")
+      .. "|"
+      .. g.showbreak
+    if gr.runs_key ~= key then
+      gr.runs_key, gr.runs = key, layout.grid_rows(gr.texts, g.widths, opts)
+    end
+    runs = gr.runs
+  else
+    g.marks[i] = false
+    return nil
+  end
+  local virt = {}
+  for r, run in ipairs(runs) do
+    local chunks = {}
+    for k, chunk in ipairs(run) do
+      local hl = GRID_HL[chunk[2]]
+      if chunk[2] == "text" and i == 1 then
+        hl = "MdTableHeader"
+      end
+      chunks[k] = { chunk[1], hl }
+    end
+    virt[r] = chunks
+  end
+  g.marks[i] = { row, 0, virt_lines = virt, virt_lines_replace = true }
+  return g.marks[i]
 end
 
 -- `M.marks(buf, top, bot, matches[, fillchars])` -> the marks that align every table
@@ -397,14 +625,21 @@ end
 -- `(pipe_table) @table`: each table node with its full extent, even where it runs past
 -- the viewport. `fillchars` defaults to setup's.
 --
+-- `view = { width, wrap, showbreak }` is the window's (the provider's `ctx.width` /
+-- `ctx.wrap` / `ctx.showbreak`); a cell's lines after its first start with `showbreak`.
+-- Under `'wrap'`, a table wider than `width` also gets, on each visible row, a mark
+-- drawing the row in a grid fitted to the window, in place of the line
+-- (`virt_lines_replace`), and no padding: the cursor's row shows the line as typed.
+--
 -- A table is measured once per change to the buffer, parsing only the rows that
 -- changed (see `measure_table`); its padding is built for the visible rows only.
-function M.marks(buf, top, bot, matches, fillchars)
-  fillchars = fillchars or M.config.fillchars
+function M.marks(buf, top, bot, matches, fillchars, view)
+  fillchars = fillchars or M.fillchars() or DEFAULTS.fillchars
   local tabstop = btv.bo[buf].tabstop
   layout.tabstop = tabstop
   local c = cache_for(buf, tabstop)
-  local opts = { align = M.config.align }
+  local opts = { align = btv.o["md_table.align"] }
+  local fit = view and view.wrap and view.width and view.width > 0 and M.wraps()
   local marks = {}
   for _, t in ipairs(tables_of(buf, matches)) do
     local tbl = c.tables[t.first]
@@ -413,8 +648,16 @@ function M.marks(buf, top, bot, matches, fillchars)
       tbl.measured = measure_table(buf, c, t)
       c.tables[t.first] = tbl
     end
+    local g = fit and grid_for(tbl, view.width, view.showbreak)
     for row = math.max(top, tbl.first), math.min(bot, tbl.last) do
-      for _, pad in ipairs(layout.row_pads(tbl.measured, row - tbl.first + 1, opts)) do
+      -- A table drawn as a grid isn't padded: the one row the cursor reveals has no
+      -- other row drawn as typed to line up with, and padded to the natural widths it
+      -- would only soft-wrap across the window.
+      local pads = g and {} or layout.row_pads(tbl.measured, row - tbl.first + 1, opts)
+      if g then
+        marks[#marks + 1] = grid_mark(tbl, g, row - tbl.first + 1, row)
+      end
+      for _, pad in ipairs(pads) do
         local text = (pad.delimiter and fillchars.delimiter or fillchars.pad):rep(pad.n)
         marks[#marks + 1] = {
           row,
@@ -541,9 +784,44 @@ end
 function M.expand(bufnr, first, last)
   local buf, a, b = target("MdTableExpand", bufnr, first, last)
   return reformat("MdTableExpand", function(bodies, base)
-    return layout.expand(bodies, { align = M.config.align, base = base })
+    return layout.expand(bodies, { align = btv.o["md_table.align"], base = base })
   end, buf, a, b)
 end
+
+-- The window a table is fitted to, as `M.marks` takes it: the narrowest of the windows
+-- in this tab that show the buffer and wrap, this one by its fresh `ctx.width`, the
+-- others by their mirrored text width (`btv.win.text_width`, the same measure). A provider's marks are the buffer's, not
+-- the window's, so every window's run has to publish the same grid, and the one that
+-- fits all of them is the narrowest's. With none wrapping, nothing is fitted.
+local function fit_view(ctx)
+  local width
+  if ctx.wrap and ctx.width and ctx.width > 0 then
+    width = ctx.width
+  end
+  for _, win in ipairs(btv.tabpage.wins(0)) do
+    if win ~= ctx.win and btv.win.buf(win) == ctx.buf and btv.wo[win].wrap then
+      local w = btv.win.text_width(win)
+      if w > 0 and (not width or w < width) then
+        width = w
+      end
+    end
+  end
+  -- Only the window whose width moved runs again, so the others would keep rows fitted
+  -- to the old width beside this one's: when the width to fit changes, run them all
+  -- once more. They come to the same narrowest width, so it settles.
+  local was = M._fit_width[ctx.buf]
+  M._fit_width[ctx.buf] = width or false
+  if was ~= nil and was ~= (width or false) then
+    btv.on_next_tick(function()
+      if btv.buf.is_valid(ctx.buf) then
+        btv.decor.invalidate({ buf = ctx.buf })
+      end
+    end)
+  end
+  return { width = width, wrap = width ~= nil, showbreak = ctx.showbreak }
+end
+
+M._fit_view = fit_view -- (for the specs)
 
 -- ----- setup ------------------------------------------------------------------
 
@@ -554,17 +832,29 @@ end
 local function define_highlights()
   btv.hl.define(0, "MdTablePad", { link = "NonText", default = true })
   btv.hl.define(0, "MdTableDelimiter", { link = "NonText", default = true })
+  -- The fitted grid's rows are drawn by the plugin rather than from the text, so they
+  -- carry their own groups: the pipes, a body cell's text and a header cell's.
+  btv.hl.define(0, "MdTableBorder", { link = "NonText", default = true })
+  btv.hl.define(0, "MdTableCell", { link = "Normal", default = true })
+  btv.hl.define(0, "MdTableHeader", { link = "Title", default = true })
+  -- A cell's `'showbreak'`, in the group vim draws the window's own in.
+  btv.hl.define(0, "MdTableBreak", { link = "NonText", default = true })
 end
 
 -- `M.setup(opts)` — (re)configure and (re)register the provider. Called with `{}` by
 -- `plugin/bemtvi-md-table.lua`, so it is on out of the box; calling it again from a
--- config just re-applies.
+-- config just re-applies. Every key but `filetypes` is the default of the option of
+-- the same name (`md_table.<key>`), which `btv.o` / `btv.wso` then set.
 --
 -- ```lua
 -- require("bemtvi-md-table").setup({
 --   filetypes = { "markdown" },  -- the filetypes whose tables are aligned
+--   enabled = true,              -- line tables up at all
 --   align = true,                -- honor `:---:` / `---:` in the cells; false pads
 --                                -- every cell on the right
+--   wrap = true,                 -- under 'wrap', draw a table wider than the window
+--                                -- as a grid that fits it, cells wrapping inside
+--                                -- their columns
 --   fillchars = "pad:·,delimiter:-",  -- the glyphs the padding is drawn in, one
 --                                -- display cell each, as a key:char list or a table;
 --                                -- "pad: " draws the spaces as plain spaces
@@ -592,16 +882,74 @@ function M.setup(opts)
       error("bemtvi-md-table.setup: fillchars: " .. why, 2)
     end
   end
-  M.config = { filetypes = fts, align = opts.align ~= false, fillchars = base_fill }
-  M._fill_errors = {}
+  for _, k in ipairs({ "enabled", "align", "wrap" }) do
+    if opts[k] ~= nil and type(opts[k]) ~= "boolean" then
+      error("bemtvi-md-table.setup: " .. k .. " must be a boolean, got " .. type(opts[k]), 2)
+    end
+  end
+  M.config = { filetypes = fts }
+  M._fill_error = nil
   M._cache = {}
+  M._fit_width = {}
+
+  -- The settings are options: `setup` gives their defaults, `btv.o` / `btv.wso` set
+  -- them, and any change repaints. Defined again by a second `setup`, an option keeps
+  -- a value it was given and takes the new default.
+  local function repaint()
+    M.refresh()
+  end
+  btv.option.define("md_table.enabled", {
+    type = "boolean",
+    default = opts.enabled ~= false,
+    desc = "line up markdown tables",
+    on_change = repaint,
+  })
+  btv.option.define("md_table.align", {
+    type = "boolean",
+    default = opts.align ~= false,
+    desc = "honor a table's :---: / ---: column alignment",
+    on_change = repaint,
+  })
+  btv.option.define("md_table.wrap", {
+    type = "boolean",
+    default = opts.wrap ~= false,
+    desc = "under 'wrap', draw a table wider than the window as a grid that fits it",
+    on_change = repaint,
+  })
+  btv.option.define("md_table.fillchars", {
+    type = "string",
+    default = fillchars_string(base_fill),
+    desc = "the glyphs the padding is drawn in, as pad:<char>,delimiter:<char>",
+    on_change = function()
+      M._fill_error = nil
+      repaint()
+    end,
+  })
 
   define_highlights()
   local group = btv.augroup.create("bemtvi-md-table")
   btv.on("ColorScheme", { group = group }, define_highlights)
+  -- The grid is fitted to every window on the buffer (`fit_view`), but a window
+  -- whose own view didn't change isn't run again when another one closes or moves
+  -- to a different buffer, so it would keep a grid fitted to that window. Run the
+  -- plugin's buffers on screen again, once the window is gone from the mirror.
+  local function refit()
+    btv.on_next_tick(function()
+      local seen = {}
+      for _, win in ipairs(btv.tabpage.wins(0)) do
+        local buf = btv.win.buf(win)
+        if not seen[buf] and btv.tbl.contains(M.config.filetypes, btv.bo[buf].filetype) then
+          seen[buf] = true
+          btv.decor.invalidate({ buf = buf })
+        end
+      end
+    end)
+  end
+  btv.on("WinClosed", { group = group }, refit)
+  btv.on("BufWinEnter", { group = group }, refit)
   btv.on("BufDelete", { group = group }, function(ev)
     M._cache[ev.buf] = nil
-    M._fill_errors[ev.buf] = nil
+    M._fit_width[ev.buf] = nil
   end)
 
   btv.decor.provider({
@@ -621,17 +969,17 @@ function M.setup(opts)
         publish({}) -- no markdown grammar, or treesitter is off here: no tables to align
         return
       end
-      local fill, err = M.fillchars(ctx.buf)
+      local fill, err = M.fillchars()
       if not fill then
-        if M._fill_errors[ctx.buf] ~= err then
-          M._fill_errors[ctx.buf] = err
+        if M._fill_error ~= err then
+          M._fill_error = err
           btv.notify(err, btv.log.levels.ERROR)
         end
         publish({})
         return
       end
-      M._fill_errors[ctx.buf] = nil
-      publish(M.marks(ctx.buf, ctx.top, ctx.bot, q.matches, fill))
+      M._fill_error = nil
+      publish(M.marks(ctx.buf, ctx.top, ctx.bot, q.matches, fill, fit_view(ctx)))
     end,
   })
 

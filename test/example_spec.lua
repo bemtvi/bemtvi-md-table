@@ -83,15 +83,13 @@ btv.test.describe("examples/sample.md", function()
     end, { message = "the padding did not come back" })
   end)
 
-  btv.test.it("7. the fill chars change with btv.g.md_table_fillchars", function(t)
+  btv.test.it("7. the fill chars change with the md_table.fillchars option", function(t)
     local delim = open(t)
-    t:feed(':lua btv.g.md_table_fillchars = "pad:.,delimiter:="<CR>')
-    t:feed(':lua require("bemtvi-md-table").refresh()<CR>')
+    t:feed(':lua btv.o["md_table.fillchars"] = "pad:.,delimiter:="<CR>')
     t:wait_for(function()
       return (pad(delim) == ("="):rep(28)) or nil
     end, { message = "the delimiter fill did not turn to =" })
-    t:feed(":lua btv.g.md_table_fillchars = nil<CR>")
-    t:feed(':lua require("bemtvi-md-table").refresh()<CR>')
+    t:feed(':lua btv.o["md_table.fillchars"] = nil<CR>')
     t:wait_for(function()
       return (pad(delim) == ("-"):rep(28)) or nil
     end, { message = "the default fill did not come back" })
@@ -124,7 +122,9 @@ btv.test.describe("examples/sample.md", function()
 
   btv.test.it("5. the fenced table is left alone", function(t)
     open(t)
-    t:feed("Gzb")
+    -- Section 3 at the top, the fence below it (section 5's grid, further down, takes
+    -- more screen rows than lines, so it is kept out of the rows counted here).
+    t:feed(find(t, "| 名前 | Language |") .. "Gzt")
     local first = find(t, "```markdown")
     -- The section-3 table above it is on screen too, and padded: the provider ran here.
     local wide = row_of(t, find(t, "| pho | Vietnamese |"))
@@ -134,5 +134,128 @@ btv.test.describe("examples/sample.md", function()
     for lnum = first + 1, first + 3 do
       expect(pad(row_of(t, lnum))).to_be("")
     end
+  end)
+
+  btv.test.it("9. a table wider than the window fits it as a grid", function(t)
+    open(t)
+    t:cmd("set wrap") -- the note's first step
+    local header = find(t, "| Service | Endpoint | Notes | Owner of the universe |")
+    -- The heading above the table at the top, the cursor on it.
+    t:feed((header - 2) .. "Gzt")
+    local top = btv.win.saveview().topline
+    local first = header - top + 1 -- the screen row of the header
+    local function grid(row)
+      return (t:decor(row) or {}).virt_lines
+    end
+    t:wait_for(function()
+      return grid(first) or nil
+    end, { message = "section 5 was never drawn as a grid" })
+    -- Every grid row fits the window and keeps its pipes in the same columns.
+    local width = btv.win.width(0) - btv.win.textoff(0)
+    local function pipes(s)
+      local out, w = {}, 0
+      for _, cp in utf8.codes(s) do
+        if cp == 124 then
+          out[#out + 1] = w
+        end
+        w = w + btv.str.displaywidth(utf8.char(cp))
+      end
+      return table.concat(out, ",")
+    end
+    local cols, row, rows = pipes(grid(first)), first, 0
+    while grid(row) do
+      expect(btv.str.displaywidth(grid(row)) <= width).to_be(true)
+      expect(pipes(grid(row))).to_be(cols)
+      row, rows = row + 1, rows + 1
+    end
+    -- Five lines (header, delimiter, three rows) drawn as more screen rows.
+    expect(rows > 5).to_be(true)
+    expect(btv.bo.modified).to_be(false)
+
+    -- `/^\| billing<CR>`: the row under the cursor shows as typed.
+    t:feed("/^\\| billing<CR>")
+    local billing = find(
+      t,
+      "| billing | https://billing.internal.example.com/v2/invoices | Batch job at 02:00 UTC. | payments |"
+    )
+    t:wait_for(function()
+      for _, s in ipairs(t:screen()) do
+        if s:find("| billing | https://billing", 1, true) then
+          return true
+        end
+      end
+      return nil
+    end, { message = "the cursor's row was not shown as typed" })
+    expect(t:cursor()[1]).to_be(billing)
+
+    -- `k`: drawn in the grid again (no screen row shows it as typed).
+    t:feed("k")
+    t:wait_for(function()
+      for _, s in ipairs(t:screen()) do
+        if s:find("| billing | https://billing", 1, true) then
+          return nil
+        end
+      end
+      return true
+    end, { message = "the billing row stayed as typed after moving off" })
+
+    -- `:set nowrap`: drawn as typed, no grid row at all.
+    t:cmd("set nowrap")
+    t:wait_for(function()
+      return not grid(first) or nil
+    end, { message = "the grid stayed under 'nowrap'" })
+    t:cmd("set wrap")
+    t:wait_for(function()
+      return grid(first) or nil
+    end, { message = "the grid didn't come back with 'wrap'" })
+  end)
+
+  btv.test.it("9. the grid re-fits a narrower window after :vsplit", function(t)
+    open(t)
+    t:cmd("set wrap") -- the note's first step
+    local header = find(t, "| Service | Endpoint | Notes | Owner of the universe |")
+    t:feed((header - 2) .. "Gzt")
+    local first = header - btv.win.saveview().topline + 1
+    local function grid(row)
+      return (t:decor(row) or {}).virt_lines
+    end
+    t:wait_for(function()
+      return grid(first) or nil
+    end, { message = "section 5 was never drawn as a grid" })
+    local wide = btv.str.displaywidth(grid(first))
+    -- The runner's screen is 80 columns: half of it, less a number gutter, is narrower
+    -- than the four columns' minimums, and the table would rightly be drawn as typed.
+    t:cmd("set nonumber norelativenumber")
+    t:cmd("vsplit")
+    t:wait_for(function()
+      local g = grid(first)
+      local width = btv.win.width(0) - btv.win.textoff(0)
+      return (g and btv.str.displaywidth(g) < wide and btv.str.displaywidth(g) <= width) or nil
+    end, { message = "the grid didn't re-fit the split" })
+    t:cmd("only")
+  end)
+
+  btv.test.it("9. 'showbreak' marks the breaks inside a cell", function(t)
+    open(t)
+    t:cmd("set wrap")
+    local header = find(t, "| Service | Endpoint | Notes | Owner of the universe |")
+    t:feed((header - 2) .. "Gzt")
+    local first = header - btv.win.saveview().topline + 1
+    local function marked()
+      local row = first
+      while (t:decor(row) or {}).virt_lines do
+        if t:decor(row).virt_lines:find("↪ ", 1, true) then
+          return true
+        end
+        row = row + 1
+      end
+      return nil
+    end
+    t:wait_for(function()
+      return (t:decor(first) or {}).virt_lines or nil
+    end, { message = "section 5 was never drawn as a grid" })
+    t:cmd("set showbreak=↪\\ ")
+    t:wait_for(marked, { message = "no cell's wrapped line started with the showbreak" })
+    t:cmd("set showbreak=")
   end)
 end)

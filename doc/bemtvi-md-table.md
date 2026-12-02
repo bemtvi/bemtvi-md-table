@@ -82,7 +82,8 @@ the spaces after it) but is not padded, because nothing after it needs lining up
 without any pipe is such a cell: GFM reads it as a row of one.
 
 A table whose columns and pipes add up to more than 1000 display cells, that has more than 20000
-rows, or that holds more than 200000 cells in all is left unaligned: a table that wide can't line up
+rows, or that holds more than 200000 cells in all is left unpadded (the first can still be drawn as
+a [fitted grid](#tables-wider-than-the-window)): a table that wide can't line up
 on any screen, and padding it would mean a string as long as its widest cell on every row; one that
 long or that dense costs too much to read again as the buffer changes. Reading such a table stops as
 soon as it's known to be one.
@@ -90,20 +91,92 @@ soon as it's known to be one.
 So does anything whose first two lines aren't a header row and a delimiter row, should the grammar
 ever hand one over: nothing is padded, and neither command rewrites it.
 
-# Toggles
+# Tables wider than the window
 
-```lua
-btv.g.md_table_align = false          -- off everywhere (default: on)
-btv.b.md_table_align = false          -- off in the current buffer
-btv.b[bufnr].md_table_align = false   -- ...or a specific buffer
+With `'wrap'` on, a table wider than its window would soft-wrap each row across the whole width
+and lose its columns. Instead it is drawn as a grid that fits the window: the columns are narrowed
+and each cell's text wraps inside its own column, so one table row can take several screen rows.
+
+```markdown
+| Service | Endpoint             | Notes                 |
+|---------|----------------------|-----------------------|
+| ingest  | kafka://events.prod. | Replayed nightly from |
+|         | example.com/ingest   | the cold archive.     |
 ```
 
-A buffer's explicit value wins over the global one. Both are read on every repaint; after
-changing one from Lua, call `require("bemtvi-md-table").refresh()` to repaint straight away.
+The file still holds one line per row: the grid rows are drawn *in place of* the lines. The row
+under the cursor is the exception, shown exactly as typed so you can edit it, and drawn in the grid
+again once the cursor moves off. A gridded table gets no inline padding, so that row isn't padded
+out to widths only the grid uses.
+
+How the columns are narrowed:
+
+- A column no wider than its fair share of the window keeps its width, so a short column (an ID, a
+  status) isn't wrapped to make room for a long one.
+- The wider columns share the rest in proportion to their widths, none going under its longest
+  word, capped at 6 cells, nor under its widest character.
+- A cell's text breaks at spaces. A word longer than its column breaks where the column ends,
+  never inside a character. A tab in a cell is drawn as one space.
+- With `'showbreak'` set, a cell's lines after its first start with it, as the window's own wrapped
+  lines do, and wrap that much narrower. A column too narrow to keep text beside it goes without.
+
+The grid re-fits when the window's width changes: a resize, a split, a gutter that grows. With the
+buffer in several windows, the grid fits the narrowest of them that wraps, since the rows it draws
+are the buffer's, shown in every window. A block quote's `>` or a list item's indent is drawn at
+the start of every grid row and counts toward the width; rows that write it differently (`> ` and
+a lazy `>`) still line up. A list marker is drawn only on the first screen row of its row.
+
+Left drawn as typed (and padded, as usual):
+
+- a table that fits the window;
+- any table under `'nowrap'`, unless another window on the same buffer wraps: the grid's rows
+  belong to the buffer, so a `'nowrap'` window shows the grid fitted to the wrapping one;
+- a table whose columns don't fit even at their narrowest;
+- a row wider than 10000 display cells, past which a table's cells aren't read at all.
+
+The grid's rows are drawn by the plugin, not from the text, so they don't carry the treesitter
+highlighting of what is in the cells (inline code, emphasis), and a visual selection isn't shown on
+them; the row under the cursor shows both as usual. Widths are measured on the raw markup, so
+`**bold**` counts its asterisks.
+
+Turn it off with the `md_table.wrap` [option](#options), or its default in `setup({ wrap = false })`.
+
+The grid needs a bemtvi newer than 0.1.0, which draws rows in place of a line
+(`virt_lines_replace`) and tells the plugin how wide the window is. On 0.1.0 a gridded table fails
+loud as a decor-provider error; `setup({ wrap = false })` keeps the plugin working there.
+
+# Options
+
+The plugin's settings are options it defines (`btv.option.define`), set like any other option,
+and a workspace can override them:
+
+```lua
+btv.o["md_table.enabled"] = false        -- off everywhere (default: on)
+btv.o["md_table.align"] = false          -- pad every cell on the right, ignoring :---:
+btv.o["md_table.wrap"] = false           -- never draw the fitted grid
+btv.o["md_table.fillchars"] = "pad:."    -- the padding's glyphs (see Fill chars)
+
+btv.wso["md_table.wrap"] = false         -- in this workspace only, kept with it
+btv.o["md_table.wrap"] = nil             -- back to the default
+```
+
+`btv.o` reads the value in effect: the workspace's override, else the value set, else the
+default, which `setup` gives (see [Configuration](#configuration)). A change repaints straight
+away. A value of the wrong type is an error, as for any option, and so is a name the plugin
+doesn't define.
+
+| Option | Type | Default | |
+|---|---|---|---|
+| `md_table.enabled` | boolean | `true` | line tables up at all |
+| `md_table.align` | boolean | `true` | honor `:---:` / `---:` in the cells |
+| `md_table.wrap` | boolean | `true` | under `'wrap'`, fit a table wider than the window as a grid |
+| `md_table.fillchars` | string | `"pad:·,delimiter:-"` | the glyphs the padding is drawn in |
 
 ## :MdTableToggle
 
-`:MdTableToggle` flips alignment for the current buffer and repaints it.
+`:MdTableToggle` flips alignment for the current buffer and repaints it. The buffer keeps its
+state in `btv.b.md_table_enabled`, which wins over the `md_table.enabled` option there. A buffer
+toggled back to what the option says drops that state and follows the option again.
 
 # Rewriting a table
 
@@ -165,13 +238,19 @@ Each table a range rewrites is its own edit, so it takes one `u` per table to un
 # Configuration
 
 `require("bemtvi-md-table").setup(opts)` reconfigures. `plugin/bemtvi-md-table.lua` calls it with
-`{}` for you; calling it again from a config re-applies. Unknown keys are an error.
+`{}` for you; calling it again from a config re-applies. Unknown keys and values of the wrong type
+are an error. Every key but `filetypes` is the default of the [option](#options) of the same name:
+a value set through `btv.o` or a workspace wins over it, and a second `setup` moves the default,
+not a value the option was given.
 
 ```lua
 require("bemtvi-md-table").setup({
   filetypes = { "markdown" },  -- the filetypes whose tables are aligned
+  enabled = true,              -- line tables up at all
   align = true,                -- honor ---: and :---: in the cells; false pads
                                -- every cell on the right
+  wrap = true,                 -- under 'wrap', draw a table wider than the window
+                               -- as a grid that fits it
   fillchars = "pad:·,delimiter:-",  -- the glyphs the padding is drawn in
 })
 ```
@@ -190,21 +269,19 @@ require("bemtvi-md-table").setup({ fillchars = "pad:·,delimiter:-" })
 
 The char is the one character after the colon, so `,` and `:` work as fill chars too
 (`"pad:,"`). Each must be one display cell wide. A key left out keeps its default, so
-`"pad: "` changes only the spaces. The table form `btv.opt` gives map options works too:
-`{ pad = " " }`. `"pad: "` draws the padding as plain spaces, its colour aside.
+`"pad: "` changes only the spaces. `setup` also takes the table form, `{ pad = " " }`.
+`"pad: "` draws the padding as plain spaces, its colour aside.
 
-Like a global-local option, it can be set at three levels, the most specific winning:
+It is the `md_table.fillchars` option, whose default `setup` gives:
 
 ```lua
-require("bemtvi-md-table").setup({ fillchars = "pad: " })  -- the base
-btv.g.md_table_fillchars = "pad:."                          -- overrides setup
-btv.b[bufnr].md_table_fillchars = { pad = "+" }             -- one buffer
+require("bemtvi-md-table").setup({ fillchars = "pad: " })  -- the default
+btv.o["md_table.fillchars"] = "pad:."                       -- overrides it
+btv.wso["md_table.fillchars"] = "pad:+"                     -- in this workspace
 ```
 
-The variables are read on every repaint; after changing one from Lua, call
-`require("bemtvi-md-table").refresh()` to repaint straight away. An invalid value is an error:
-`setup` raises it, and a variable is reported once on the message line as `E474`, with that
-buffer's tables left unaligned until it is fixed.
+An invalid value is an error: `setup` raises it, and the option's is reported once on the message
+line as `E474`, with the tables left unpadded until it is fixed.
 
 # Highlights
 
@@ -214,7 +291,18 @@ buffer's tables left unaligned until it is fixed.
 `NonText` is the dim group for glyphs that aren't part of the text, which keeps the padding
 visibly apart from what you typed.
 
-Both are `default` links, so a colorscheme or your config can restyle them. They are re-linked
+The grid for [tables wider than the window](#tables-wider-than-the-window) draws its rows itself,
+so it has groups for what it draws besides its delimiter row (`MdTableDelimiter`) and its padding
+(`MdTablePad`). The grid's padding is plain spaces whatever the [fill chars](#fill-chars): they set
+added spaces apart from typed ones, and in the grid every space is added.
+
+- `MdTableBorder` — the pipes, and a block quote's or list's prefix. Linked by default to `NonText`.
+- `MdTableCell` — a body cell's text. Linked by default to `Normal`.
+- `MdTableHeader` — a header cell's text. Linked by default to `Title`.
+- `MdTableBreak` — the `'showbreak'` at the start of a cell's wrapped lines. Linked by default to
+  `NonText`, the group the window's own `'showbreak'` is drawn in.
+
+All are `default` links, so a colorscheme or your config can restyle them. They are re-linked
 after a colorscheme loads.
 
 # API
@@ -229,7 +317,14 @@ See [Configuration](#configuration).
 
 `require("bemtvi-md-table").enabled(bufnr)`
 
-Whether tables are aligned in `bufnr` (`0` = the current buffer), from the toggles above.
+Whether tables are aligned in `bufnr` (`0` = the current buffer): the buffer's
+`:MdTableToggle` state when it has one, else the `md_table.enabled` option.
+
+## wraps
+
+`require("bemtvi-md-table").wraps()`
+
+Whether a table wider than the window is drawn as a fitted grid: the `md_table.wrap` option.
 
 ## toggle
 
@@ -260,11 +355,10 @@ What `:MdTableExpand` runs, with the same arguments and result as [shrink](#shri
 
 ## fillchars
 
-`require("bemtvi-md-table").fillchars(bufnr)`
+`require("bemtvi-md-table").fillchars()`
 
-The fill chars in effect for `bufnr` (`0` = the current buffer), as `{ pad = ..., delimiter = ... }`:
-the buffer's variable, else the global one, else setup's. An invalid variable returns `nil` and
-the `E474` message. See [Fill chars](#fill-chars).
+The fill chars in effect, as `{ pad = ..., delimiter = ... }`, from the `md_table.fillchars`
+option. An invalid value returns `nil` and the `E474` message. See [Fill chars](#fill-chars).
 
 # How it works
 
@@ -272,8 +366,9 @@ A `btv.decor.provider` scoped to the configured filetypes runs whenever a window
 changes: on scroll, resize, or an edit. It declares the treesitter query `(pipe_table) @table`, so
 each run is handed the tables that touch the viewport, each with its full extent even where it runs
 above or below the screen. It reads each table's rows, so the columns agree past the edge, and
-publishes one inline `virt_text` mark per padded cell. Each publish replaces the previous one, so
-nothing is left behind when a cell shrinks. While the grammar is still loading, or a large file's
+publishes one inline `virt_text` mark per padded cell. Each publish replaces what the previous one
+drew in that window's rows, so nothing is left behind when a cell shrinks, and another window on the
+buffer keeps what was drawn for its own rows. While the grammar is still loading, or a large file's
 first parse is unfinished, it keeps what is drawn and runs again when the tree is ready.
 
 Only tables on screen are measured, and each table's column widths are cached until the buffer next
@@ -284,6 +379,13 @@ Earlier measures are kept, up to a budget of cells, so a big table scrolled away
 elsewhere isn't parsed again when you come back. Parsing a row stops once it runs past the width
 limit, and a cell too long to fit is known to be without measuring it. The padding itself is built for the visible rows only. The cache is dropped when the buffer
 is deleted.
+
+Under `'wrap'`, the provider is told the window's text width (it runs again when that changes),
+and a table wider than it gets one more mark per visible row: the row's grid rows as `virt_lines`
+with `virt_lines_replace`, which the core draws in place of the line except on the cursor's row.
+Each row's cell texts are measured once and kept with its parsed row, so re-fitting after an edit
+measures only the rows it changed; the fitted widths are kept per table and width until the buffer
+changes.
 
 # Tests
 

@@ -516,3 +516,365 @@ btv.test.describe("layout: characters that aren't plain", function()
     expect(why).to_match("more than")
   end)
 end)
+
+-- ----- the fitted grid ----------------------------------------------------------
+
+-- A chunk run as the text it draws.
+local function drawn(run)
+  local parts = {}
+  for _, chunk in ipairs(run) do
+    parts[#parts + 1] = chunk[1]
+  end
+  return table.concat(parts)
+end
+
+local function sum(list)
+  local n = 0
+  for _, v in ipairs(list) do
+    n = n + v
+  end
+  return n
+end
+
+btv.test.describe("layout.cell_texts", function()
+  btv.test.it("trims each cell, with or without outer pipes", function()
+    local line = "|  a  | b b |"
+    expect(layout.cell_texts(layout.row(line), line)).to_equal({ "a", "b b" })
+    line = "  a | b"
+    expect(layout.cell_texts(layout.row(line), line)).to_equal({ "a", "b" })
+  end)
+
+  btv.test.it("draws a tab as a space", function()
+    local line = "| a\tb | c |"
+    expect(layout.cell_texts(layout.row(line), line)).to_equal({ "a b", "c" })
+  end)
+
+  btv.test.it("keeps an escaped pipe as text", function()
+    local line = [[| a \| b | c |]]
+    expect(layout.cell_texts(layout.row(line), line)).to_equal({ [[a \| b]], "c" })
+  end)
+end)
+
+btv.test.describe("layout.columns", function()
+  btv.test.it("gives each column its widest text and its longest word, capped", function()
+    local naturals, mins = layout.columns({
+      { "id", "a description of some length" },
+      { "1234", "short" },
+    })
+    expect(naturals).to_equal({ 4, 28 })
+    -- `1234` is one word, so the column can't go under 4; `description` is 11 wide,
+    -- capped at `MIN_COL`.
+    expect(mins).to_equal({ 4, layout.MIN_COL })
+  end)
+
+  btv.test.it(
+    "never puts a minimum over the natural width or under the widest character",
+    function()
+      local naturals, mins = layout.columns({ { "ab", "日" }, { "", "x" } })
+      expect(naturals).to_equal({ 2, 2 })
+      expect(mins).to_equal({ 2, 2 })
+    end
+  )
+
+  btv.test.it("counts a column only some rows reach", function()
+    local naturals = layout.columns({ { "a" }, { "a", "bbb" } })
+    expect(naturals).to_equal({ 1, 3 })
+  end)
+end)
+
+btv.test.describe("layout.fit", function()
+  btv.test.it("keeps the natural widths of a table that fits", function()
+    -- 3 + 5 plus `| ` ` | ` ` |` = 8 + 7
+    expect(layout.fit({ 3, 5 }, { 1, 1 }, 15)).to_equal({ 3, 5 })
+  end)
+
+  btv.test.it("is nil when even the minimums don't fit", function()
+    expect(layout.fit({ 10, 10 }, { 6, 6 }, 18)).to_be_nil()
+  end)
+
+  btv.test.it("fills the width exactly when it squeezes", function()
+    local widths = layout.fit({ 10, 40, 20 }, { 3, 6, 6 }, 50)
+    expect(sum(widths) + layout.grid_overhead(3)).to_be(50)
+  end)
+
+  btv.test.it("leaves a short column at its natural width", function()
+    local widths = layout.fit({ 3, 60, 60 }, { 3, 6, 6 }, 60)
+    expect(widths[1]).to_be(3)
+  end)
+
+  btv.test.it("shares by natural width among the columns over their fair share", function()
+    -- 120 cells for three columns: a share of 40, which each is over.
+    local widths = layout.fit({ 50, 100, 150 }, { 6, 6, 6 }, 120 + layout.grid_overhead(3))
+    expect(widths).to_equal({ 20, 40, 60 })
+  end)
+
+  btv.test.it("doesn't spend on a short column what the others need for their minimums", function()
+    -- A 4-wide column is within its fair share, but keeping it would leave the two wide
+    -- columns under their minimums.
+    local widths = layout.fit({ 4, 100, 100 }, { 1, 6, 6 }, 14 + layout.grid_overhead(3))
+    expect(sum(widths)).to_be(14)
+    expect(widths[2] >= 6 and widths[3] >= 6).to_be(true)
+  end)
+
+  btv.test.it("holds for any table: within the width, between minimum and natural", function()
+    local seed = 12345
+    local function rand(n)
+      seed = (seed * 1103515245 + 12345) % 2147483648
+      return seed % n
+    end
+    for _ = 1, 500 do
+      local n = 1 + rand(6)
+      local naturals, mins = {}, {}
+      for j = 1, n do
+        naturals[j] = rand(80)
+        mins[j] = math.min(naturals[j], rand(10))
+      end
+      local avail = rand(200)
+      local widths = layout.fit(naturals, mins, avail)
+      local budget = avail - layout.grid_overhead(n)
+      if sum(mins) > budget then
+        expect(widths).to_be_nil()
+      else
+        expect(sum(widths) <= budget).to_be(true)
+        for j = 1, n do
+          expect(widths[j] >= mins[j] and widths[j] <= naturals[j]).to_be(true)
+        end
+        -- A squeezed table uses every cell it has.
+        if sum(naturals) > budget then
+          expect(sum(widths)).to_be(budget)
+        end
+      end
+    end
+  end)
+end)
+
+btv.test.describe("layout.wrap_cell", function()
+  btv.test.it("breaks at spaces", function()
+    expect(layout.wrap_cell("the quick brown fox", 10)).to_equal({ "the quick", "brown fox" })
+  end)
+
+  btv.test.it("leaves text that fits whole", function()
+    expect(layout.wrap_cell("short", 10)).to_equal({ "short" })
+    expect(layout.wrap_cell("", 4)).to_equal({ "" })
+  end)
+
+  btv.test.it("breaks a word longer than the column by width", function()
+    expect(layout.wrap_cell("kafka://events.prod", 8)).to_equal({ "kafka://", "events.p", "rod" })
+  end)
+
+  btv.test.it("continues after a broken word on the same line when it fits", function()
+    expect(layout.wrap_cell("abcdefghij kl", 4)).to_equal({ "abcd", "efgh", "ij", "kl" })
+    expect(layout.wrap_cell("abcdef g", 4)).to_equal({ "abcd", "ef g" })
+  end)
+
+  btv.test.it("never splits a wide character", function()
+    expect(layout.wrap_cell("日本語", 3)).to_equal({ "日", "本", "語" })
+    expect(layout.wrap_cell("日本語", 4)).to_equal({ "日本", "語" })
+  end)
+
+  btv.test.it("keeps a combining mark with its letter", function()
+    local e = "e\u{301}"
+    expect(layout.wrap_cell(e .. e .. e, 2)).to_equal({ e .. e, e })
+  end)
+
+  btv.test.it("drops the spaces where a line breaks", function()
+    expect(layout.wrap_cell("aaa    bbb", 4)).to_equal({ "aaa", "bbb" })
+  end)
+end)
+
+btv.test.describe("layout.grid_rows", function()
+  btv.test.it("wraps each cell inside its column", function()
+    local rows = layout.grid_rows({ "ingest", "kafka://events.prod example.com" }, { 6, 12 })
+    local out = {}
+    for i, run in ipairs(rows) do
+      out[i] = drawn(run)
+    end
+    expect(out).to_equal({
+      "| ingest | kafka://even |",
+      "|        | ts.prod      |",
+      "|        | example.com  |",
+    })
+  end)
+
+  btv.test.it("places each line by its column's alignment", function()
+    local rows = layout.grid_rows(
+      { "a", "b", "c" },
+      { 3, 3, 3 },
+      { aligns = { "left", "right", "center" } }
+    )
+    expect(drawn(rows[1])).to_be("| a   |   b |  c  |")
+  end)
+
+  btv.test.it("draws a missing cell empty, and the prefix on every row", function()
+    local rows = layout.grid_rows({ "aa bb" }, { 2, 3 }, { prefix = "> " })
+    expect(drawn(rows[1])).to_be("> | aa |     |")
+    expect(drawn(rows[2])).to_be("> | bb |     |")
+  end)
+
+  btv.test.it("tags pipes, text and padding apart", function()
+    local rows = layout.grid_rows({ "a" }, { 3 }, { fill = "·" })
+    expect(rows[1]).to_equal({
+      { "| ", "border" },
+      { "a", "text" },
+      { "··", "pad" },
+      { " |", "border" },
+    })
+  end)
+
+  btv.test.it("draws every row at the grid's full width", function()
+    local widths = { 4, 7, 3 }
+    local rows = layout.grid_rows({ "日本 語", "a b c d e f g h", "" }, widths)
+    for _, run in ipairs(rows) do
+      expect(btv.str.displaywidth(drawn(run))).to_be(sum(widths) + layout.grid_overhead(3))
+    end
+  end)
+end)
+
+btv.test.describe("layout.grid_delimiter", function()
+  btv.test.it("spans each column and its spaces, colons at the edges", function()
+    local run = layout.grid_delimiter({ 3, 3, 3 }, { aligns = { "left", "right", "center" } })[1]
+    expect(drawn(run)).to_be("|-----|----:|:---:|")
+  end)
+end)
+
+btv.test.describe("layout: the grid's column stats, updated", function()
+  -- Random rows' stats, as `cell_stats` would give: up to 5 columns of small widths.
+  local seed = 777
+  local function rand(n)
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    return seed % n
+  end
+  local function random_stats()
+    local st = { nat = {}, word = {}, pw = rand(4) }
+    for j = 1, 1 + rand(5) do
+      st.nat[j] = rand(30)
+      st.word[j] = math.min(st.nat[j], rand(12))
+    end
+    return st
+  end
+
+  btv.test.it("agrees with stats worked out from scratch, edit after edit", function()
+    local rows = {}
+    for i = 1, 40 do
+      rows[i] = random_stats()
+    end
+    local agg = layout.columns_agg(rows)
+    for _ = 1, 300 do
+      -- Replace a random run of rows with a random run of new ones.
+      local from = 1 + rand(#rows)
+      local to = math.min(#rows, from + rand(4))
+      local gone = table.move(rows, from, to, 1, {})
+      local came = {}
+      for k = 1, rand(5) do
+        came[k] = random_stats()
+      end
+      local next_rows = table.move(rows, 1, from - 1, 1, {})
+      table.move(came, 1, #came, #next_rows + 1, next_rows)
+      table.move(rows, to + 1, #rows, #next_rows + 1, next_rows)
+      if #next_rows == 0 then
+        next_rows = { random_stats() }
+        came[#came + 1] = next_rows[1]
+      end
+      rows = next_rows
+      agg = layout.columns_update(agg, function()
+        return rows
+      end, gone, came)
+      local n1, m1, w1 = layout.columns_from(agg)
+      local n2, m2, w2 = layout.columns_from(layout.columns_agg(rows))
+      expect(n1).to_equal(n2)
+      expect(m1).to_equal(m2)
+      expect(w1).to_be(w2)
+    end
+  end)
+end)
+
+btv.test.describe("layout: cells that aren't plain stay fast", function()
+  btv.test.it("measures and wraps a cell of zero-width characters in linear time", function()
+    local zwsp = "\u{200B}"
+    local t0 = os.clock()
+    layout.cell_stats({ zwsp:rep(20000) })
+    layout.wrap_cell(("a" .. zwsp):rep(5000), 7)
+    -- Each step asked the whole cell for its next character, so these took 0.6 s and
+    -- 1.2 s, growing with the square of the cell.
+    expect(os.clock() - t0 < 0.3).to_be(true)
+  end)
+end)
+
+btv.test.describe("layout: a table too wide to pad", function()
+  btv.test.it("is still read whole, for the grid, up to MAX_PARSE_WIDTH", function()
+    local long = ("lorem ipsum dolor sit amet "):rep(40)
+    local m = layout.measure({ "| id | text |", "|---|---|", "| 1 | " .. long .. "|" }, {
+      limit = layout.MAX_PARSE_WIDTH,
+    })
+    expect(m.wide).to_be(true) -- not padded
+    expect(m.unparsed).to_be(false) -- but its cells are all there
+    m = layout.measure(
+      { "| a |", "|---|", "| " .. ("w"):rep(layout.MAX_PARSE_WIDTH + 10) .. " |" },
+      {
+        limit = layout.MAX_PARSE_WIDTH,
+      }
+    )
+    expect(m.unparsed).to_be(true)
+  end)
+end)
+
+btv.test.describe("layout.grid_rows: prefixes", function()
+  btv.test.it("draws the continuation prefix on the rows after the first", function()
+    local rows = layout.grid_rows({ "aa bb" }, { 2 }, { prefix = "- ", cont_prefix = "  " })
+    expect(drawn(rows[1])).to_be("- | aa |")
+    expect(drawn(rows[2])).to_be("  | bb |")
+  end)
+end)
+
+btv.test.describe("layout.wrap_cell: long characters", function()
+  btv.test.it("keeps a character longer than the slice it is read through whole", function()
+    -- One character: eleven emoji joined by ZWJs, 74 bytes, two cells. A slice cut
+    -- inside a UTF-8 sequence read its end as a boundary, splitting the chain.
+    local chain = ("👩\u{200D}"):rep(10) .. "👩"
+    expect(layout.wrap_cell(chain .. "b", 2)).to_equal({ chain, "b" })
+  end)
+end)
+
+btv.test.describe("layout.columns: a narrower MIN_COL", function()
+  btv.test.it("never lets a column go narrower than one character can be drawn", function()
+    local saved = layout.MIN_COL
+    layout.MIN_COL = 1
+    local _, mins = layout.columns({ { "\194\133abc" } }) -- a C1 control (4 cells) + abc
+    layout.MIN_COL = saved
+    expect(mins[1] >= 4).to_be(true)
+  end)
+end)
+
+btv.test.describe("layout: 'showbreak' in the grid", function()
+  btv.test.it("wraps a cell's later lines narrower", function()
+    expect(layout.wrap_cell("aaa bbb ccc ddd", 7, 5)).to_equal({ "aaa bbb", "ccc", "ddd" })
+    expect(layout.wrap_cell("abcdefghijkl", 5, 3)).to_equal({ "abcde", "fgh", "ijk", "l" })
+  end)
+
+  btv.test.it("draws it before each later line of a cell, in its own chunk", function()
+    local rows = layout.grid_rows({ "aaa bbb ccc", "x" }, { 7, 1 }, { showbreak = "> " })
+    expect(drawn(rows[1])).to_be("| aaa bbb | x |")
+    expect(drawn(rows[2])).to_be("| > ccc   |   |")
+    local kinds = {}
+    for _, chunk in ipairs(rows[2]) do
+      kinds[#kinds + 1] = chunk[2]
+    end
+    expect(btv.tbl.contains(kinds, "break")).to_be(true)
+  end)
+
+  btv.test.it("keeps every row the grid's width", function()
+    local rows = layout.grid_rows(
+      { "日本語 の テキスト です", "a b c d e f" },
+      { 6, 4 },
+      { showbreak = "↪ " }
+    )
+    for _, run in ipairs(rows) do
+      expect(btv.str.displaywidth(drawn(run))).to_be(10 + layout.grid_overhead(2))
+    end
+  end)
+
+  btv.test.it("leaves it out of a column too narrow to keep text beside it", function()
+    local rows = layout.grid_rows({ "ab cd" }, { 2 }, { showbreak = "> " })
+    expect(drawn(rows[2])).to_be("| cd |")
+  end)
+end)

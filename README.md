@@ -25,6 +25,10 @@ like `'fillchars'`: `setup({ fillchars = "pad: " })` draws the spaces as plain s
 still holds exactly what you typed, so `:w` writes it unchanged. Columns re-align as you type, respect `---:` / `:---:` alignment, measure wide
 characters by display width, and are left alone inside code fences.
 
+With `'wrap'` on, a table wider than the window is drawn as a grid that fits it, each cell's text
+wrapping inside its own column. The row under the cursor shows as typed, for editing. This needs
+a bemtvi newer than 0.1.0; `setup({ wrap = false })` turns it off.
+
 Tables are found by the markdown treesitter grammar, so they are aligned only where it is
 installed: run `:TSInstall markdown` once.
 
@@ -39,7 +43,9 @@ btv.plugins({
 })
 ```
 
-Turn it off with `btv.g.md_table_align = false` (everywhere) or `:MdTableToggle` (this buffer).
+Turn it off with the option `btv.o["md_table.enabled"] = false` (everywhere; `btv.wso` for one
+workspace) or `:MdTableToggle` (this buffer). The settings are options a workspace can override:
+`md_table.enabled`, `md_table.align`, `md_table.wrap` and `md_table.fillchars`.
 
 To change the text itself, `:MdTableExpand` writes the table under the cursor out as the padded
 grid, and `:MdTableShrink` writes it back in the least space it takes. Both take a range

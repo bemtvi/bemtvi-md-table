@@ -4,7 +4,7 @@
 --
 -- `setup()` is a full reconfigure, so a user calling
 -- `require("bemtvi-md-table").setup({...})` from their init.lua just re-applies it.
--- To switch it off use `btv.g.md_table_align = false` (global) or
--- `btv.b[bufnr].md_table_align = false` (one buffer), or `:MdTableToggle`. See
+-- To switch it off set the option `btv.o["md_table.enabled"] = false` (everywhere;
+-- `btv.wso` for one workspace), or `:MdTableToggle` (this buffer). See
 -- `:help bemtvi-md-table`.
 require("bemtvi-md-table").setup({})

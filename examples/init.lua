@@ -47,8 +47,10 @@ btv.plugins({
 --
 --    TYPE THIS: `:MdTableToggle`  -> the padding disappears from this buffer.
 --               `:MdTableToggle`  -> and comes back.
---    `btv.g.md_table_align = false` in a config turns it off everywhere;
---    `btv.b.md_table_align = false` in one buffer.
+--    The option `btv.o["md_table.enabled"] = false` in a config turns it off
+--    everywhere (`btv.wso[...]` for this workspace only).
+--
+-- 7. The padding's look: see the code after this block.
 --
 -- 8. Write the padding into the file, and take it out again.
 --
@@ -59,19 +61,44 @@ btv.plugins({
 --    SEE THAT:  the text is back to one space per cell and `|---|---|---|`, drawn as a
 --               grid again by the virtual padding.
 --    `:%MdTableExpand` (any range) rewrites every table it touches.
+--
+-- 9. A table wider than the window (section 5), under `'wrap'`.
+--
+--    TYPE THIS: `:set wrap` (if it's off), then `G`.
+--    SEE THAT:  section 5's table is a grid that fits the window: the columns are
+--               narrowed and each cell's text wraps inside its own column, so one
+--               table row takes several screen rows. The file still holds one line
+--               per row; the grid is drawn in place of them, in `MdTableBorder`,
+--               `MdTableCell` and `MdTableHeader` (linked to `NonText`, `Normal`,
+--               `Title`).
+--    TYPE THIS: `/^\| billing<CR>` (search is PCRE: a bare `|` would mean "or")
+--    SEE THAT:  the row under the cursor shows as typed, ready to edit, wrapping
+--               like any long line. `k` and it's drawn in the grid again.
+--    TYPE THIS: `:vsplit`
+--    SEE THAT:  the grid re-fits to the narrower windows, and both show it: a grid
+--               belongs to the buffer, so it fits the narrowest window showing it.
+--               `:q` to go back, and it widens again.
+--    TYPE THIS: `:set showbreak=↪\ ` (the backslash keeps the space)
+--    SEE THAT:  each cell's wrapped lines start with `↪ `, as the window marks a wrapped
+--               line's, dimmed in `MdTableBreak` (linked to `NonText`).
+--               `:set showbreak=` to take it off.
+--    TYPE THIS: `:set nowrap`
+--    SEE THAT:  the table is drawn as typed and padded, running off the right edge.
+--               `:set wrap` to bring the grid back.
+--    `setup({ wrap = false })` (or the option `btv.o["md_table.wrap"] = false`, or
+--    `btv.wso[...]` for this workspace) keeps every table drawn as typed.
 --------------------------------------------------------------------------------
 
 -- 7. The padding's look: the dashes are `MdTableDelimiter` and the spaces `MdTablePad`,
 --    both linked to `NonText`. Restyle either; uncomment to see the dashes in red:
 -- btv.hl.define(0, "MdTableDelimiter", { fg = "#f38ba8" })
 --
---    The glyphs are fill chars, a `'fillchars'`-style key:char list. Set them for
---    every buffer, or one (the buffer's wins), then repaint:
+--    The glyphs are fill chars, a `'fillchars'`-style key:char list, in the option
+--    `md_table.fillchars`. A change repaints by itself:
 --
---    TYPE THIS: `:lua btv.g.md_table_fillchars = "pad:.,delimiter:="`
---               `:lua require("bemtvi-md-table").refresh()`
+--    TYPE THIS: `:lua btv.o["md_table.fillchars"] = "pad:.,delimiter:="`
 --    SEE THAT:  the padding turns to dots and the delimiter fill to `=`.
---               `:lua btv.g.md_table_fillchars = nil` and refresh to go back.
+--               `:lua btv.o["md_table.fillchars"] = nil` to go back.
 --
 --    Or from a config: `require("bemtvi-md-table").setup({ fillchars = "pad: " })` draws
 --    the added spaces as plain spaces (still dimmed, like the dashes).

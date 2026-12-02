@@ -103,8 +103,6 @@ local USER_TABLE = {
 
 btv.test.describe("bemtvi-md-table", function()
   btv.test.before_each(function()
-    btv.g.md_table_align = nil
-    btv.g.md_table_fillchars = nil
     md.setup({})
   end)
 
@@ -440,7 +438,7 @@ btv.test.describe("bemtvi-md-table", function()
     open(t, USER_TABLE)
     wait_aligned(t, 3, 5)
     t:cmd("MdTableToggle")
-    expect(btv.b.md_table_align).to_be(false)
+    expect(btv.b.md_table_enabled).to_be(false)
     t:wait_for(function()
       return (#inline(4) == 0) or nil
     end, { message = "the padding stayed after toggling off" })
@@ -448,11 +446,68 @@ btv.test.describe("bemtvi-md-table", function()
     wait_aligned(t, 3, 5, "the padding did not come back after toggling on")
   end)
 
-  btv.test.it("is off everywhere with btv.g.md_table_align = false", function(t)
-    btv.g.md_table_align = false
+  btv.test.it("is off everywhere with the md_table.enabled option off", function(t)
+    open(t, USER_TABLE)
+    wait_aligned(t, 3, 5)
+    -- A change to the option repaints: no refresh() asked for.
+    btv.o["md_table.enabled"] = false
+    t:wait_for(function()
+      return (#inline(4) == 0) or nil
+    end, { message = "the padding stayed with md_table.enabled off" })
+    btv.o["md_table.enabled"] = true
+    wait_aligned(t, 3, 5, "the padding did not come back")
+  end)
+
+  btv.test.it("follows the option again once toggled back to it", function(t)
+    open(t, USER_TABLE)
+    wait_aligned(t, 3, 5)
+    -- Off and on again: the buffer agrees with the option, so it holds no state of
+    -- its own and the option still reaches it.
+    t:cmd("MdTableToggle")
+    t:cmd("MdTableToggle")
+    expect(btv.b.md_table_enabled).to_be_nil()
+    btv.o["md_table.enabled"] = false
+    t:wait_for(function()
+      return (#inline(4) == 0) or nil
+    end, { message = "the option didn't reach a buffer toggled off and on" })
+    -- Toggled away from the option, the buffer keeps its own state.
+    t:cmd("MdTableToggle")
+    wait_aligned(t, 3, 5, "the toggle didn't turn the buffer on against the option")
+    btv.o["md_table.enabled"] = true
+    btv.o["md_table.enabled"] = false
+    t:sleep(200)
+    expect(#inline(4)).never.to_be(0)
+  end)
+
+  btv.test.it("takes the settings' defaults from setup, and its options win", function(t)
+    md.setup({ enabled = false })
     open(t, USER_TABLE)
     t:sleep(200)
     expect(#inline(4)).to_be(0)
+    btv.o["md_table.enabled"] = true
+    wait_aligned(t, 3, 5, "the option didn't win over setup's default")
+    -- A second setup moves the default, not a value the option was given.
+    md.setup({ enabled = false })
+    expect(btv.o["md_table.enabled"]).to_be(true)
+  end)
+
+  btv.test.it("follows a workspace's override of an option", function(t)
+    open(t, USER_TABLE)
+    wait_aligned(t, 3, 5)
+    btv.wso["md_table.fillchars"] = "pad:~"
+    t:wait_for(function()
+      return painted(t, 5) == "| a ~~~~| b ~~~~~~~| c ~~~~~~~~~|" or nil
+    end, { message = "the workspace's fill chars were not drawn" })
+    btv.wso["md_table.fillchars"] = nil
+  end)
+
+  btv.test.it("refuses an option of the wrong type, and a setup key", function()
+    expect(function()
+      btv.o["md_table.wrap"] = "no"
+    end).to_error()
+    expect(function()
+      md.setup({ align = "yes" })
+    end).to_error("align must be a boolean")
   end)
 
   btv.test.it("draws the padding in setup's fillchars, as a key:char list", function(t)
@@ -479,31 +534,25 @@ btv.test.describe("bemtvi-md-table", function()
     expect(painted(t, 5)).to_be("| a ,,,,| b ,,,,,,,| c ,,,,,,,,,|")
   end)
 
-  btv.test.it("btv.g.md_table_fillchars overrides setup, and btv.b the global", function(t)
+  btv.test.it("draws the md_table.fillchars option, keeping the keys it leaves out", function(t)
     open(t, USER_TABLE)
     wait_aligned(t, 3, 5)
-    btv.g.md_table_fillchars = "pad:."
-    md.refresh()
+    btv.o["md_table.fillchars"] = "pad:."
     t:wait_for(function()
       return painted(t, 5) == "| a ....| b .......| c .........|" or nil
-    end, { message = "the global fillchars were not drawn" })
-    btv.b.md_table_fillchars = { pad = "+" }
-    md.refresh(btv.buf.current())
-    t:wait_for(function()
-      return painted(t, 5) == "| a ++++| b +++++++| c +++++++++|" or nil
-    end, { message = "the buffer's fillchars did not win over the global ones" })
+    end, { message = "the option's fill chars were not drawn" })
+    expect(painted(t, 4)).to_be("|-------|----------|------------|")
   end)
 
-  btv.test.it("refuses bad fillchars in a variable loudly and draws nothing", function(t)
+  btv.test.it("refuses bad fillchars in the option loudly and draws nothing", function(t)
     open(t, USER_TABLE)
     wait_aligned(t, 3, 5)
-    btv.b.md_table_fillchars = "pad:ab"
-    md.refresh(btv.buf.current())
+    btv.o["md_table.fillchars"] = "pad:ab"
     t:wait_for(function()
       return (#inline(4) == 0) or nil
     end, { message = "the table stayed padded with invalid fillchars" })
     expect(t:message()).to_contain("E474")
-    expect(t:message()).to_contain("pad:ab")
+    expect(t:message()).to_contain("md_table.fillchars=pad:ab")
   end)
 
   btv.test.it("links both padding groups to NonText by default", function()
